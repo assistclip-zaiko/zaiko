@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ja"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>在庫の記録</title>
+<meta name="robots" content="noindex">
+<style>
+body{font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;margin:0;padding:24px 16px;text-align:center;background:#f4f4f1;color:#222}
+.card{background:#fff;border-radius:16px;padding:28px 18px;box-shadow:0 2px 10px rgba(0,0,0,.08);max-width:420px;margin:0 auto}
+.label{font-size:13px;color:#888}
+.item{font-size:30px;font-weight:bold;margin:4px 0 18px;word-break:break-all}
+.msg{font-size:19px;margin:12px 0;line-height:1.5}
+.ok{color:#1a7f37;font-weight:bold;font-size:22px}
+.warn{color:#b42318;font-weight:bold}
+button{font-size:18px;padding:14px 18px;margin:6px;border-radius:12px;border:1px solid #ccc;background:#fff;min-width:120px}
+button.primary{background:#222;color:#fff;border-color:#222}
+.qtybox{margin:10px 0 6px}
+.qbtn{font-size:30px;width:64px;min-width:64px;height:64px;padding:0;border-radius:50%}
+.qbtn:disabled{opacity:.3}
+.qty{display:inline-block;font-size:40px;font-weight:bold;min-width:96px;height:72px;vertical-align:middle;text-align:center;text-align-last:center;border:2px solid #ddd;border-radius:14px;background:#fafafa;color:#222;margin:0 6px;padding:0 8px;-webkit-appearance:none;appearance:none}
+.qty:disabled{opacity:.5}
+.alt{margin-top:18px;font-size:15px}
+.alt a{color:#555}
+.seg{display:flex;justify-content:center;gap:8px;margin:8px 0 14px}
+.seg button,.places button{min-width:0;flex:0 0 auto;padding:12px 18px;margin:4px}
+.seg button.sel,.places button.sel{background:#222;color:#fff;border-color:#222}
+.places{margin:4px 0 10px}
+.sub{font-size:14px;color:#666;margin:10px 0 2px}
+.foot{font-size:13px;color:#888;margin-top:22px}
+.foot a{color:#888}
+</style></head>
+<body><div class="card">
+<div class="label" id="itemLabel">出庫する資材</div>
+<div class="item" id="item"></div>
+<div id="main"></div>
+<div class="foot" id="foot"></div>
+</div>
+<script>
+/* ===== 設定（ここだけ書き換えます） ===== */
+// Apps Script を「全員」に公開したウェブアプリのURL
+var API_URL = 'https://script.google.com/macros/s/AKfycbz4cYayr_Pojzn2Qb_SUBm0EC1ullW05UfTqY7KIsTkXv-0iWD8Y55Z8Dg_aU18VwqfOw/exec';
+// Apps Script の API_KEY と同じ値（変えないでください）
+var API_KEY = 'taxMnP5Ws38indeC54YQRqKYSvhd';
+/* ======================================== */
+
+// Apps Script の google.script.run と同じ書き方で、APIを呼べるようにする
+var google = { script: { get run() {
+  var ok = function(){}, ng = function(){};
+  var p = new Proxy({}, { get: function(_, name) {
+    if (name === 'withSuccessHandler') return function(f){ ok = f; return p; };
+    if (name === 'withFailureHandler') return function(f){ ng = f; return p; };
+    return function() {
+      var args = Array.prototype.slice.call(arguments);
+      fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ key: API_KEY, action: name, args: args }),
+        credentials: 'omit',
+        redirect: 'follow'
+      }).then(function(r){ return r.json(); })
+        .then(function(j){ if (j && j.ok) ok(j.result); else ng(new Error((j && j.error) || '記録できませんでした')); })
+        .catch(function(){ ng(new Error('通信できませんでした。電波を確認して、もう一度QRを読んでください')); });
+    };
+  }});
+  return p;
+}}};
+</script>
+<script>
+var ITEM = '';
+var VALID = false;
+var STAFF = [];
+var AUTO_NAME = '';
+var KEY = 'zaiko_staff';
+var lastRow = null;
+var qty = 1;
+var busy = false;
+var MAX_PICK = 50;   // 数字をタップしたときに選べる最大数
+var PLACES = ['1F', '4F', '倉庫'];
+var lastStock = null;
+var altKind = 'in', aQty = 1, aFrom = '', aTo = '1F';
+var inRow = null;
+
+function $(id){ return document.getElementById(id); }
+// 名前はスマホに保存しつつ、保存できないブラウザでも画面を開いている間は覚えておく
+var curName = AUTO_NAME || null;
+function getName(){
+  if (curName) return curName;
+  try { var v = localStorage.getItem(KEY); if (v) return v; } catch(e){}
+  return null;
+}
+function setName(n){ curName = n; try { localStorage.setItem(KEY, n); } catch(e){} }
+function clearName(){ curName = null; try { localStorage.removeItem(KEY); } catch(e){} }
+function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+
+function init(){
+  $('item').textContent = ITEM || '（資材が指定されていません）';
+  if (!VALID){
+    $('main').innerHTML = '<div class="msg warn">この資材は資材マスターにありません。<br>QRコードを作り直してください。</div>';
+    return;
+  }
+  var n = getName();
+  if (!n || STAFF.indexOf(n) < 0){ askName(); return; }
+  doRecord(n, false);
+}
+
+function askName(){
+  $('main').innerHTML = '<div class="msg">名前を選んでください<br><span style="font-size:14px;color:#888">次回からは読むだけで記録されます</span></div>' +
+    STAFF.map(function(s){ return '<button data-n="' + esc(s) + '" onclick="pick(this.getAttribute(\'data-n\'))">' + esc(s) + '</button>'; }).join('');
+  $('foot').innerHTML = '';
+}
+
+function pick(n){ setName(n); doRecord(n, false); }
+
+function doRecord(n, force){
+  $('main').innerHTML = '<div class="msg">記録中…</div>';
+  google.script.run.withSuccessHandler(function(r){ done(r, n); }).withFailureHandler(fail).record(ITEM, n, 1, force);
+}
+
+function done(r, n){
+  if (r.dup){
+    $('main').innerHTML = '<div class="msg warn">さっき同じ資材を記録したばかりです。<br>もう1つ記録しますか？</div>' +
+      '<button class="primary" onclick="doRecord(getName(), true)">もう1つ記録</button>' +
+      '<button onclick="skip()">記録しない</button>';
+    return;
+  }
+  lastRow = r.row;
+  qty = 1;
+  lastStock = r.stock;
+  renderOut();
+}
+
+function renderOut(){
+  var n = getName();
+  $('itemLabel').textContent = '出庫する資材';
+  var s = '<div class="msg ok">✓ 出庫を記録しました</div>' +
+    '<div class="qtybox"><div class="label">数量（数字をタップで選べます）</div>' +
+    '<button class="qbtn" id="minus" onclick="changeQty(-1)">−</button>' +
+    '<select class="qty" id="qty" onchange="saveQty(Number(this.value))">' + qtyOptions(qty) + '</select>' +
+    '<button class="qbtn" id="plus" onclick="changeQty(1)">＋</button>' +
+    '<div class="label" id="qstatus">&nbsp;</div></div>' +
+    '<div id="stock"></div>' +
+    '<button onclick="doUndo()">間違えたので取り消す</button>' +
+    '<div class="alt"><a href="#" onclick="showAlt(\'in\');return false;">入庫・移動だった場合はこちら</a></div>';
+  $('main').innerHTML = s;
+  showStock(lastStock);
+  updateQtyButtons();
+  $('foot').innerHTML = '記録者：' + esc(n) + '　<a href="#" onclick="wrongName();return false;">名前が違う</a>';
+}
+
+function showStock(st){
+  if (!st || !$('stock')) return;
+  var s = '<div class="msg">残り（合計）：' + esc(st.total) + '</div>';
+  if (st.low && st.ordered > 0) s += '<div class="msg">基準値を下回っています（発注済み：' + esc(st.ordered) + '）</div>';
+  else if (st.low) s += '<div class="msg warn">基準値を下回りました。発注してください</div>';
+  $('stock').innerHTML = s;
+}
+
+function qtyOptions(sel){
+  var max = Math.max(MAX_PICK, sel), h = '';
+  for (var i = 1; i <= max; i++) h += '<option value="' + i + '"' + (i === sel ? ' selected' : '') + '>' + i + '</option>';
+  return h;
+}
+
+function setQtyView(n){
+  var el = $('qty');
+  if (!el) return;
+  if (n > el.options.length) el.innerHTML = qtyOptions(n);
+  el.value = String(n);
+}
+
+function updateQtyButtons(){
+  if ($('minus')) $('minus').disabled = busy || qty <= 1;
+  if ($('plus')) $('plus').disabled = busy;
+  if ($('qty')) $('qty').disabled = busy;
+}
+
+function changeQty(d){
+  saveQty(qty + d);
+}
+
+function saveQty(nq){
+  if (busy || !lastRow) return;
+  if (!(nq >= 1) || nq === qty) { setQtyView(qty); return; }
+  busy = true;
+  updateQtyButtons();
+  $('qstatus').textContent = '保存中…';
+  google.script.run.withSuccessHandler(function(r){
+    busy = false;
+    qty = r.qty;
+    setQtyView(qty);
+    $('qstatus').textContent = '保存しました';
+    lastStock = r.stock;
+    showStock(r.stock);
+    updateQtyButtons();
+  }).withFailureHandler(function(e){
+    busy = false;
+    setQtyView(qty);
+    updateQtyButtons();
+    $('qstatus').textContent = '';
+    fail(e);
+  }).setQty(lastRow, ITEM, getName(), nq);
+}
+
+/* ---------- 入庫・移動 ---------- */
+function showAlt(kind){
+  if (busy) return;
+  altKind = kind;
+  if (kind === 'in') { aFrom = ''; if (!aTo) aTo = '1F'; }
+  if (aQty < 1) aQty = 1;
+  $('itemLabel').textContent = '入庫・移動する資材';
+  var seg = '<div class="seg">' +
+    '<button class="' + (kind === 'in' ? 'sel' : '') + '" onclick="showAlt(\'in\')">入庫</button>' +
+    '<button class="' + (kind === 'move' ? 'sel' : '') + '" onclick="showAlt(\'move\')">移動</button></div>';
+  var q = '<div class="qtybox"><div class="label">数量</div>' +
+    '<button class="qbtn" id="aminus" onclick="altQty(aQty - 1)">−</button>' +
+    '<select class="qty" id="aqty" onchange="altQty(Number(this.value))">' + qtyOptions(aQty) + '</select>' +
+    '<button class="qbtn" onclick="altQty(aQty + 1)">＋</button></div>';
+  var places = '';
+  if (kind === 'move') places += '<div class="sub">どこから</div>' + placeButtons('from', aFrom);
+  places += '<div class="sub">どこへ</div>' + placeButtons('to', aTo);
+  var ok = altReady();
+  var btn = '<button class="primary" id="altGo" onclick="submitAlt()"' + (ok ? '' : ' disabled') + '>' +
+    (kind === 'in' ? '入庫を記録' : '移動を記録') + '</button>';
+  var back = '<div class="alt"><a href="#" onclick="backToOut();return false;">やっぱり出庫だった</a></div>';
+  $('main').innerHTML = '<div class="msg" style="font-size:15px;color:#666">記録すると、さっきの出庫は取り消されます</div>' +
+    seg + q + places + btn + back;
+  if ($('aminus')) $('aminus').disabled = aQty <= 1;
+}
+
+function placeButtons(which, cur){
+  return '<div class="places">' + PLACES.map(function(p){
+    return '<button class="' + (p === cur ? 'sel' : '') + '" onclick="setPlace(\'' + which + '\',\'' + p + '\')">' + esc(p) + '</button>';
+  }).join('') + '</div>';
+}
+
+function setPlace(which, p){
+  if (which === 'from') aFrom = p; else aTo = p;
+  showAlt(altKind);
+}
+
+function altQty(n){
+  if (!(n >= 1)) n = 1;
+  aQty = n;
+  showAlt(altKind);
+}
+
+function altReady(){
+  if (!aTo) return false;
+  if (altKind === 'move') return !!aFrom && aFrom !== aTo;
+  return true;
+}
+
+function backToOut(){
+  if (busy) return;
+  if (lastRow) renderOut();
+  else init();
+}
+
+function submitAlt(){
+  if (busy || !altReady()) return;
+  busy = true;
+  $('altGo').disabled = true;
+  $('altGo').textContent = '記録中…';
+  var n = getName();
+  google.script.run.withSuccessHandler(function(r){
+    busy = false;
+    lastRow = null;
+    inRow = r.row;
+    var what = altKind === 'in'
+      ? '入庫（' + esc(aTo) + 'に' + aQty + '）'
+      : '移動（' + esc(aFrom) + ' → ' + esc(aTo) + '、' + aQty + '）';
+    var s = '<div class="msg ok">✓ ' + what + 'を記録しました</div>';
+    if (r.matched) {
+      s += '<div class="msg" style="font-size:16px">発注（' + esc(r.matched.date) + ' ' + esc(r.matched.who) +
+        (r.matched.vendor ? '・' + esc(r.matched.vendor) : '') + '）を入荷済みにしました</div>';
+    }
+    s += '<div id="stock"></div><button onclick="undoAlt()">間違えたので取り消す</button>';
+    $('main').innerHTML = s;
+    showStock(r.stock);
+  }).withFailureHandler(function(e){
+    busy = false;
+    fail(e);
+  }).recordInOrMove(lastRow, ITEM, n, altKind, aQty, aFrom, aTo);
+}
+
+function undoAlt(){
+  if (!inRow) return;
+  google.script.run.withSuccessHandler(function(){
+    inRow = null;
+    $('main').innerHTML = '<div class="msg">取り消しました</div>';
+    $('foot').innerHTML = '';
+  }).withFailureHandler(fail).undoIn(inRow, ITEM, getName());
+}
+
+function skip(){
+  $('main').innerHTML = '<div class="msg">記録しませんでした</div>';
+}
+
+function doUndo(){
+  if (!lastRow) return;
+  google.script.run.withSuccessHandler(function(){
+    lastRow = null;
+    $('main').innerHTML = '<div class="msg">取り消しました</div>';
+    $('foot').innerHTML = '';
+  }).withFailureHandler(fail).undo(lastRow, ITEM, getName());
+}
+
+function wrongName(){
+  var old = getName();
+  var go = function(){ clearName(); lastRow = null; inRow = null; askName(); };
+  if (inRow){
+    google.script.run.withSuccessHandler(go).withFailureHandler(fail).undoIn(inRow, ITEM, old);
+  } else if (lastRow){
+    google.script.run.withSuccessHandler(go).withFailureHandler(fail).undo(lastRow, ITEM, old);
+  } else { go(); }
+}
+
+function fail(e){
+  $('main').innerHTML = '<div class="msg warn">エラー：' + esc(e && e.message ? e.message : e) + '</div>';
+}
+
+/* QRから開いたとき：資材の確認と、名前がわかっていればそのまま1つ出庫（通信1回） */
+function boot(){
+  var q = new URLSearchParams(location.search);
+  ITEM = q.get('item') || '';
+  $('item').textContent = ITEM || '（資材が指定されていません）';
+  if (!ITEM) { $('main').innerHTML = '<div class="msg warn">QRコードから開いてください</div>'; return; }
+  if (API_URL.indexOf('https://') !== 0) { $('main').innerHTML = '<div class="msg warn">設定が終わっていません（API_URL）</div>'; return; }
+  $('main').innerHTML = '<div class="msg">記録中…</div>';
+  var n = getName();
+  google.script.run.withSuccessHandler(function(r){
+    VALID = !!r.valid;
+    STAFF = r.staff || [];
+    if (!VALID) { init(); return; }
+    if (r.rec) { done(r.rec, n); return; }
+    if (n && STAFF.indexOf(n) < 0) clearName();
+    askName();
+  }).withFailureHandler(fail).open(ITEM, n);
+}
+
+boot();
+</script>
+</body></html>
