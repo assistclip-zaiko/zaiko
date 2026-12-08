@@ -33,6 +33,7 @@ button.primary{background:#222;color:#fff;border-color:#222}
 <div class="label" id="itemLabel">出庫する資材</div>
 <div class="item" id="item"></div>
 <div id="main"></div>
+<div class="label" id="slow" style="display:none;margin-top:12px">混み合っています。そのまま少しお待ちください…</div>
 <div class="foot" id="foot"></div>
 </div>
 <script>
@@ -51,15 +52,30 @@ var google = { script: { get run() {
     if (name === 'withFailureHandler') return function(f){ ng = f; return p; };
     return function() {
       var args = Array.prototype.slice.call(arguments);
+      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timedOut = false, finished = false;
+      // 30秒たっても返事がなければ打ち切る（固まったままにしない）
+      var limit = setTimeout(function(){ timedOut = true; if (ctrl) ctrl.abort(); if (!finished) { finished = true; ng(new Error('時間がかかりすぎたので中断しました')); } }, 30000);
+      // 6秒たっても終わらなければ「少し待って」と表示
+      var slow = setTimeout(function(){ var m = document.getElementById('slow'); if (m) m.style.display = 'block'; }, 6000);
+      var end = function(){ clearTimeout(limit); clearTimeout(slow); var m = document.getElementById('slow'); if (m) m.style.display = 'none'; };
       fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ key: API_KEY, action: name, args: args }),
         credentials: 'omit',
-        redirect: 'follow'
-      }).then(function(r){ return r.json(); })
-        .then(function(j){ if (j && j.ok) ok(j.result); else ng(new Error((j && j.error) || '記録できませんでした')); })
-        .catch(function(){ ng(new Error('通信できませんでした。電波を確認して、もう一度QRを読んでください')); });
+        redirect: 'follow',
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function(r){ return r.text(); })
+        .then(function(t){
+          end(); if (finished) return; finished = true;
+          var j = null;
+          try { j = JSON.parse(t); } catch (e) {}
+          if (!j) { ng(new Error('記録先から正しい返事がありませんでした（公開設定やURLを確認してください）')); return; }
+          if (j.ok) ok(j.result); else ng(new Error(j.error || '記録できませんでした'));
+        })
+        .catch(function(){ end(); if (finished) return; finished = true; ng(new Error('通信できませんでした。電波を確認してください')); });
     };
   }});
   return p;
@@ -316,7 +332,9 @@ function wrongName(){
 }
 
 function fail(e){
-  $('main').innerHTML = '<div class="msg warn">エラー：' + esc(e && e.message ? e.message : e) + '</div>';
+  $('main').innerHTML = '<div class="msg warn">エラー：' + esc(e && e.message ? e.message : e) + '</div>' +
+    '<button class="primary" onclick="location.reload()">もう一度試す</button>' +
+    '<div class="label" style="margin-top:10px">記録されたかどうかは、もう一度試したときの画面で確認できます</div>';
 }
 
 /* QRから開いたとき：資材の確認と、名前がわかっていればそのまま1つ出庫（通信1回） */
